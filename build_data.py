@@ -32,6 +32,7 @@ SPARK_STEP = 4           # 추이 그래프: 4시간 간격 종가
 KST = 9 * 3600
 REQ_PER_SEC = 15         # Gate 공개 API 한도(10초 200회)보다 여유 있게
 WORKERS = 8
+BAR_HOURS = 4            # 숏청산÷OI, OI÷거래대금을 계산하는 봉 길이 (UTC 기준 4시간봉)
 
 
 # ---------------------------------------------------------------- 수집
@@ -87,6 +88,18 @@ def fetch_candles(contract: str):
     return out
 
 
+def fetch_stats(contract: str, bar_end: int):
+    """방금 마감된 4시간봉 동안의 숏 청산액 합계와 봉 마감 시점 미결제약정(OI), 둘 다 달러."""
+    rows = get_json("/contract_stats", {"contract": contract, "interval": "1h",
+                                        "from": bar_end - BAR_HOURS * 3600, "limit": BAR_HOURS + 4})
+    rows = sorted((r for r in rows if bar_end - BAR_HOURS * 3600 <= int(r["time"]) < bar_end),
+                  key=lambda r: int(r["time"]))
+    if not rows:
+        return None
+    return (sum(float(r.get("short_liq_usd") or 0) for r in rows),
+            float(rows[-1].get("open_interest_usd") or 0))
+
+
 # ---------------------------------------------------------------- 계산
 
 def r6(x: float | None):
@@ -94,7 +107,7 @@ def r6(x: float | None):
     return None if x is None else float(f"{x:.6g}")
 
 
-def summarize(cs: list, now: int) -> dict | None:
+def summarize(cs: list, now: int, stats=None, bar_end: int = 0) -> dict | None:
     """한 종목의 시간봉 → 화면에서 필요한 요약값.
 
     화면은 여기에 현재가(실시간)를 더해 상승률을 계산합니다.
@@ -128,7 +141,16 @@ def summarize(cs: list, now: int) -> dict | None:
     spark_from = hour_now - MAX_DAYS * 24 * 3600
     spark = [r6(c[3]) for c in cs if c[0] >= spark_from][::-1][::SPARK_STEP][::-1]
 
+    # 방금 마감된 4시간봉: 숏 청산액 ÷ OI (%), OI ÷ 그 봉 거래대금
+    sliq = oi_turn = None
+    if stats and stats[1] > 0:
+        liq, oi = stats
+        bar_vol = sum(c[4] for c in cs if bar_end - BAR_HOURS * 3600 <= c[0] < bar_end)
+        sliq = r6(liq / oi * 100)
+        oi_turn = r6(oi / bar_vol) if bar_vol > 0 else None
+
     return {
+        "sliq": sliq, "oi_turn": oi_turn,
         "base": base, "low": low, "high": high, "runup": runup,
         "daily": daily, "vol_avg": r6(vol_avg), "spark": spark,
         "listed_h": len(cs),
@@ -141,13 +163,19 @@ def build(out_dir: Path = SITE) -> Path:
     names = sorted(c["name"] for c in contracts
                    if c.get("status") == "trading" and not c.get("in_delisting"))
     now = int(time.time())
+    bar_end = now // (BAR_HOURS * 3600) * (BAR_HOURS * 3600)
     result, failed = {}, []
 
     def job(name):
         try:
-            return name, summarize(fetch_candles(name), now)
+            cs = fetch_candles(name)
         except Exception as e:  # 개별 종목 실패는 건너뜀
             return name, e
+        try:
+            stats = fetch_stats(name, bar_end)
+        except Exception:       # 청산·OI 통계만 실패하면 그 칸만 비움
+            stats = None
+        return name, summarize(cs, now, stats, bar_end)
 
     with ThreadPoolExecutor(WORKERS) as ex:
         for i, (name, s) in enumerate(ex.map(job, names), 1):
@@ -165,6 +193,7 @@ def build(out_dir: Path = SITE) -> Path:
     data = {
         "generated_at": now,
         "max_days": MAX_DAYS,
+        "bar_end": bar_end, "bar_hours": BAR_HOURS,            # sliq·oi_turn 기준 봉
         "spark_step_h": SPARK_STEP,
         "day_ids": list(range(today - MAX_DAYS, today + 1)),  # daily 배열의 KST 날짜(일 번호)
         "contracts": result,
